@@ -1,0 +1,2272 @@
+suppressPackageStartupMessages({
+  library(Seurat)
+  library(ggplot2)
+  library(patchwork)
+  library(ggrepel)
+  library(optparse)
+  library(Matrix)
+})
+
+# ============================================================
+# 1. COMMAND LINE ARGUMENTS
+# ============================================================
+
+option_list <- list(
+
+  make_option(
+    c("-i", "--input"),
+    type = "character",
+    dest = "input",
+    default = NULL,
+    help = "Input joint Seurat RDS"
+  ),
+
+  make_option(
+    c("-o", "--outdir"),
+    type = "character",
+    dest = "outdir",
+    default = "Poster_Tfh_Merged_Final"
+  ),
+
+  make_option(
+    "--exclude",
+    type = "character",
+    dest = "exclude",
+    default = "0,6"
+  ),
+
+  make_option(
+    "--tfh",
+    type = "character",
+    dest = "tfh",
+    default = "5"
+  ),
+
+  make_option(
+    "--dpi",
+    type = "integer",
+    dest = "dpi",
+    default = 400
+  ),
+
+  make_option(
+    "--point-size",
+    type = "double",
+    dest = "point_size",
+    default = 1.6
+  ),
+
+  make_option(
+    "--zoom-iqr",
+    type = "double",
+    dest = "zoom_iqr",
+    default = 3
+  ),
+
+  make_option(
+    "--no-zoom",
+    action = "store_true",
+    dest = "no_zoom",
+    default = FALSE
+  ),
+
+  make_option(
+    "--score-method",
+    type = "character",
+    dest = "score_method",
+    default = "zmean"
+  ),
+
+  make_option(
+    "--dotplot-image",
+    type = "character",
+    dest = "dotplot_image",
+    default = NULL
+  ),
+
+  make_option(
+    "--reumap",
+    action = "store_true",
+    dest = "reumap",
+    default = FALSE
+  ),
+
+  make_option(
+    "--pcs",
+    type = "integer",
+    dest = "pcs",
+    default = 15
+  ),
+
+  make_option(
+    "--save-rds",
+    action = "store_true",
+    dest = "save_rds",
+    default = FALSE
+  )
+)
+
+parser <- OptionParser(
+  option_list = option_list
+)
+
+opt <- parse_args(parser)
+
+if (is.null(opt$input) || !file.exists(opt$input)) {
+  print_help(parser)
+  stop("A valid RDS is required using -i")
+}
+
+if (
+  length(opt$dpi) != 1 ||
+  is.na(opt$dpi) ||
+  opt$dpi < 72 ||
+  length(opt$point_size) != 1 ||
+  is.na(opt$point_size) ||
+  opt$point_size <= 0 ||
+  length(opt$zoom_iqr) != 1 ||
+  is.na(opt$zoom_iqr) ||
+  opt$zoom_iqr <= 0 ||
+  length(opt$pcs) != 1 ||
+  is.na(opt$pcs) ||
+  opt$pcs < 2
+) {
+  stop("Invalid numeric argument")
+}
+
+if (!opt$score_method %in% c("zmean", "meanlog")) {
+  stop("--score-method must be zmean or meanlog")
+}
+
+if (!is.null(opt$dotplot_image)) {
+
+  if (!file.exists(opt$dotplot_image)) {
+    stop("DotPlot image not found: ", opt$dotplot_image)
+  }
+
+  if (!requireNamespace("png", quietly = TRUE)) {
+    stop("Install the png package first")
+  }
+}
+
+dir.create(
+  opt$outdir,
+  recursive = TRUE,
+  showWarnings = FALSE
+)
+
+set.seed(42)
+
+cat("\n========================================\n")
+cat("FINAL INTEGRATED TFH VISUALIZATION\n")
+cat("========================================\n")
+
+cat("Input:", opt$input, "\n")
+cat("Output:", opt$outdir, "\n")
+cat("Score method:", opt$score_method, "\n")
+cat("Point size:", opt$point_size, "\n")
+cat("DPI:", opt$dpi, "\n")
+
+
+# ============================================================
+# 2. GENES AND ANNOTATIONS
+# ============================================================
+
+tissues <- c(
+  "Skull",
+  "Sternum"
+)
+
+signature_genes <- c(
+  "Pdcd1",
+  "Tox",
+  "Icos"
+)
+
+marker_genes <- c(
+  "Cd3d",
+  "Cd3e",
+  "Cd4",
+  "Cd8a",
+  "Cd8b1",
+  "Pdcd1",
+  "Cxcr5",
+  "Bcl6",
+  "Il21",
+  "Icos",
+  "Tox",
+  "Ascl2",
+  "Cd40lg",
+  "Slamf6",
+  "Foxp3",
+  "Il2ra",
+  "Ctla4"
+)
+
+feature_genes <- c(
+  "Icos",
+  "Il21",
+  "Pdcd1",
+  "Tox",
+  "Ascl2",
+  "Cxcr5",
+  "Bcl6"
+)
+
+annotation_map <- c(
+  "1" = "CCR7+ naive-like T cells",
+  "2" = "Treg-like",
+  "3" = "CD4 T cells",
+  "4" = "Activated Treg-like",
+  "5" = "Tfh"
+)
+
+annotation_colors <- c(
+  "CCR7+ naive-like T cells" = "#437BA5",
+  "Treg-like" = "#8978B8",
+  "CD4 T cells" = "#309B87",
+  "Activated Treg-like" = "#DC9A55",
+  "Tfh" = "#C23A55"
+)
+
+ink <- "#18283C"
+muted <- "#65768B"
+crimson <- "#C23A55"
+
+
+# ============================================================
+# 3. POINT SIZE SETTINGS
+#
+# NEW:
+# Annotated UMAP points are slightly larger.
+# ============================================================
+
+annotated_point_size <- opt$point_size * 1.20
+
+split_point_size <- opt$point_size * 1.08
+
+score_point_size <- opt$point_size * 1.13
+
+feature_point_size <- opt$point_size * 0.87
+
+cat(
+  "Annotated point size:",
+  annotated_point_size,
+  "\n"
+)
+
+
+# ============================================================
+# 4. POSTER THEME
+# ============================================================
+
+poster_theme <- function(sz = 16) {
+
+  theme_classic(base_size = sz) +
+
+    theme(
+
+      plot.title = element_text(
+        face = "bold",
+        size = sz * 1.23,
+        color = ink,
+        margin = margin(b = 7)
+      ),
+
+      plot.subtitle = element_text(
+        size = sz * 0.83,
+        color = muted,
+        margin = margin(b = 10)
+      ),
+
+      plot.caption = element_text(
+        size = sz * 0.68,
+        color = muted,
+        hjust = 0
+      ),
+
+      axis.title = element_text(
+        face = "bold",
+        color = ink
+      ),
+
+      axis.text = element_text(
+        color = muted
+      ),
+
+      strip.text = element_text(
+        face = "bold",
+        color = ink,
+        size = sz * 0.88
+      ),
+
+      strip.background = element_rect(
+        fill = "#F2F5F9",
+        color = NA
+      ),
+
+      legend.title = element_text(
+        face = "bold",
+        color = ink
+      ),
+
+      legend.text = element_text(
+        color = ink
+      ),
+
+      legend.position = "bottom",
+
+      plot.margin = margin(
+        12, 15, 12, 15
+      ),
+
+      plot.background = element_rect(
+        fill = "white",
+        color = NA
+      )
+    )
+}
+
+
+# ============================================================
+# 5. SAVE FUNCTIONS
+# ============================================================
+
+save_fig <- function(
+  p,
+  filename,
+  width,
+  height
+) {
+
+  for (ext in c("png", "pdf")) {
+
+    destination <- file.path(
+      opt$outdir,
+      paste0(filename, ".", ext)
+    )
+
+    ggsave(
+      filename = destination,
+      plot = p,
+      width = width,
+      height = height,
+      units = "in",
+      dpi = opt$dpi,
+      bg = "white",
+      limitsize = FALSE,
+      device = ext
+    )
+  }
+
+  cat("--> Saved:", filename, "\n")
+}
+
+save_csv <- function(
+  dat,
+  filename
+) {
+
+  write.csv(
+    dat,
+    file.path(opt$outdir, filename),
+    row.names = FALSE
+  )
+}
+
+
+# ============================================================
+# 6. LOAD JOINT SEURAT OBJECT
+# ============================================================
+
+cat("\nLoading Seurat object...\n")
+
+O <- readRDS(opt$input)
+
+if (!inherits(O, "Seurat")) {
+  stop("Input is not a Seurat object")
+}
+
+if (!"RNA" %in% Assays(O)) {
+  stop("RNA assay not found")
+}
+
+if (!all(
+  c("seurat_clusters", "tissue") %in%
+    colnames(O[[]])
+)) {
+  stop("Missing cluster or tissue metadata")
+}
+
+if (!"umap" %in% Reductions(O)) {
+  stop("UMAP reduction missing")
+}
+
+DefaultAssay(O) <- "RNA"
+
+Idents(O) <- "seurat_clusters"
+
+observed_tissues <- as.character(
+  unique(O$tissue)
+)
+
+if (
+  !all(tissues %in% observed_tissues) ||
+  any(!observed_tissues %in% tissues)
+) {
+  stop("Expected Skull and Sternum")
+}
+
+cat("\nOriginal cluster counts:\n")
+print(table(O$seurat_clusters))
+
+cat("\nOriginal tissue counts:\n")
+print(table(O$tissue))
+
+
+# ============================================================
+# 7. PREPARE SEURAT V5 RNA LAYERS
+# ============================================================
+
+rna_layers <- Layers(
+  O[["RNA"]],
+  search = NA
+)
+
+if (any(
+  grepl(
+    "^(counts|data)\\.",
+    rna_layers
+  )
+)) {
+
+  cat("\nJoining split RNA layers...\n")
+
+  O <- JoinLayers(
+    O,
+    assay = "RNA"
+  )
+}
+
+rna_layers <- Layers(
+  O[["RNA"]],
+  search = NA
+)
+
+if (!"data" %in% rna_layers) {
+
+  if (!"counts" %in% rna_layers) {
+    stop("RNA counts layer missing")
+  }
+
+  cat("\nNormalizing RNA...\n")
+
+  O <- NormalizeData(
+    O,
+    assay = "RNA",
+    verbose = FALSE
+  )
+}
+
+missing_genes <- setdiff(
+  signature_genes,
+  rownames(O[["RNA"]])
+)
+
+if (length(missing_genes) > 0) {
+
+  stop(
+    "Missing signature genes: ",
+    paste(missing_genes, collapse = ", ")
+  )
+}
+
+
+# ============================================================
+# 8. CONTINUOUS THREE-GENE TFH SIGNATURE
+#
+# Z-score is calculated separately for each gene.
+# The reference is ALL cells in the joint object.
+# ============================================================
+
+cat("\nCalculating continuous Tfh signature...\n")
+
+expression_matrix <- LayerData(
+  O,
+  assay = "RNA",
+  layer = "data"
+)
+
+expr3 <- t(
+  as.matrix(
+    expression_matrix[
+      signature_genes,
+      colnames(O),
+      drop = FALSE
+    ]
+  )
+)
+
+colnames(expr3) <- signature_genes
+
+# Mean per gene
+
+gene_means <- colMeans(expr3)
+
+# Standard deviation per gene
+
+gene_sds <- apply(
+  expr3,
+  2,
+  sd
+)
+
+gene_sds[
+  !is.finite(gene_sds) |
+    gene_sds == 0
+] <- 1
+
+# Gene-wise standardization
+
+expr_z <- sweep(
+  expr3,
+  2,
+  gene_means,
+  "-"
+)
+
+expr_z <- sweep(
+  expr_z,
+  2,
+  gene_sds,
+  "/"
+)
+
+# Mean of three standardized genes
+
+score_z <- rowMeans(expr_z)
+
+# Alternative mean normalized expression
+
+score_log <- rowMeans(expr3)
+
+names(score_z) <- rownames(expr3)
+names(score_log) <- rownames(expr3)
+
+O$TFH3_MeanZ <- as.numeric(
+  score_z[colnames(O)]
+)
+
+O$TFH3_MeanLogNorm <- as.numeric(
+  score_log[colnames(O)]
+)
+
+O$TFH3_Score <- if (
+  opt$score_method == "zmean"
+) {
+
+  O$TFH3_MeanZ
+
+} else {
+
+  O$TFH3_MeanLogNorm
+}
+
+# Preserve old triple-positive definition
+# as additional metadata, not for score coloring.
+
+if (
+  "counts" %in%
+    Layers(O[["RNA"]], search = NA)
+) {
+
+  raw_counts <- LayerData(
+    O,
+    assay = "RNA",
+    layer = "counts"
+  )
+
+  selected_counts <- raw_counts[
+    signature_genes,
+    colnames(O),
+    drop = FALSE
+  ]
+
+  O$TFH3_TripleDetected <- as.logical(
+    Matrix::colSums(
+      selected_counts > 0
+    ) == 3
+  )
+
+} else {
+
+  O$TFH3_TripleDetected <- rep(
+    NA,
+    ncol(O)
+  )
+}
+
+O$Poster_Annotation <- unname(
+  annotation_map[
+    as.character(O$seurat_clusters)
+  ]
+)
+
+cat(
+  "Continuous score calculated for",
+  ncol(O),
+  "cells.\n"
+)
+
+
+# ============================================================
+# 9. FULL CLUSTER MARKER DOTPLOT
+# ============================================================
+
+all_clusters <- sort(
+  unique(
+    as.character(O$seurat_clusters)
+  )
+)
+
+O$DotCluster <- factor(
+  as.character(O$seurat_clusters),
+  levels = all_clusters
+)
+
+cat("\nGenerating marker DotPlot...\n")
+
+if (!is.null(opt$dotplot_image)) {
+
+  img <- png::readPNG(
+    opt$dotplot_image
+  )
+
+  aspect <- dim(img)[2] / dim(img)[1]
+
+  p_dot <- ggplot() +
+
+    annotation_raster(
+      img,
+      xmin = 0,
+      xmax = aspect,
+      ymin = 0,
+      ymax = 1
+    ) +
+
+    coord_fixed(
+      ratio = 1,
+      xlim = c(0, aspect),
+      ylim = c(0, 1),
+      expand = FALSE
+    ) +
+
+    theme_void()
+
+  dot_height <- 24 / aspect
+
+} else {
+
+  available_dot <- intersect(
+    marker_genes,
+    rownames(O[["RNA"]])
+  )
+
+  if (length(available_dot) < 2) {
+    stop("Insufficient DotPlot markers")
+  }
+
+  p_dot <- DotPlot(
+    O,
+    features = available_dot,
+    assay = "RNA",
+    group.by = "DotCluster",
+    scale = TRUE,
+    dot.scale = 8,
+    cols = c(
+      "#D4CEDD",
+      "#4829F2"
+    )
+  ) +
+
+    RotatedAxis() +
+
+    labs(
+      title = "Skull and Sternum BM | Tfh and Treg markers",
+      subtitle = "All original joint clusters",
+      x = "Marker genes",
+      y = "Original cluster"
+    ) +
+
+    theme_classic(
+      base_size = 16
+    ) +
+
+    theme(
+
+      plot.title = element_text(
+        face = "bold",
+        size = 22,
+        color = ink
+      ),
+
+      plot.subtitle = element_text(
+        color = muted,
+        size = 12
+      ),
+
+      axis.text.x = element_text(
+        angle = 45,
+        hjust = 1,
+        vjust = 1,
+        size = 12,
+        color = ink
+      ),
+
+      axis.text.y = element_text(
+        face = "bold",
+        size = 13,
+        color = ink
+      ),
+
+      legend.position = "right",
+
+      plot.margin = margin(
+        12, 18, 12, 12
+      )
+    )
+
+  dot_height <- 10
+}
+
+save_fig(
+  p_dot,
+  "Fig03_FullCluster_Marker_DotPlot",
+  24,
+  dot_height
+)
+
+
+# ============================================================
+# 10. SELECT CLUSTERS FOR POSTER
+# ============================================================
+
+if (tolower(opt$exclude) == "none") {
+
+  exclude <- character(0)
+
+} else {
+
+  exclude <- trimws(
+    strsplit(
+      opt$exclude,
+      ",",
+      fixed = TRUE
+    )[[1]]
+  )
+
+  exclude <- exclude[
+    nzchar(exclude)
+  ]
+}
+
+keep <- setdiff(
+  all_clusters,
+  exclude
+)
+
+if (length(keep) == 0) {
+  stop("No retained clusters")
+}
+
+if (!opt$tfh %in% keep) {
+  stop("Tfh cluster was excluded")
+}
+
+unknown_clusters <- setdiff(
+  keep,
+  names(annotation_map)
+)
+
+if (length(unknown_clusters) > 0) {
+
+  stop(
+    "Missing annotations for: ",
+    paste(unknown_clusters, collapse = ", ")
+  )
+}
+
+selected_cells <- colnames(O)[
+  as.character(O$seurat_clusters) %in% keep
+]
+
+P <- subset(
+  O,
+  cells = selected_cells
+)
+
+DefaultAssay(P) <- "RNA"
+
+Idents(P) <- "seurat_clusters"
+
+P$Poster_Annotation <- factor(
+  P$Poster_Annotation,
+  levels = unname(
+    annotation_map[keep]
+  )
+)
+
+cat(
+  "\nRetained clusters:",
+  paste(keep, collapse = ", "),
+  "\n"
+)
+
+cat(
+  "Retained cells:",
+  ncol(P),
+  "\n"
+)
+
+
+# ============================================================
+# 11. OPTIONAL RECOMPUTE UMAP
+# ============================================================
+
+if (opt$reumap) {
+
+  cat("\nRecomputing selected-cell UMAP...\n")
+
+  P <- NormalizeData(
+    P,
+    verbose = FALSE
+  )
+
+  P <- FindVariableFeatures(
+    P,
+    nfeatures = 2000,
+    verbose = FALSE
+  )
+
+  P <- ScaleData(
+    P,
+    features = VariableFeatures(P),
+    verbose = FALSE
+  )
+
+  P <- RunPCA(
+    P,
+    npcs = max(
+      30,
+      opt$pcs
+    ),
+    verbose = FALSE
+  )
+
+  P <- RunUMAP(
+    P,
+    reduction = "pca",
+    dims = seq_len(opt$pcs),
+    seed.use = 42,
+    verbose = FALSE
+  )
+
+  # Preserve original cluster assignments
+
+  Idents(P) <- "seurat_clusters"
+}
+
+
+# ============================================================
+# 12. BUILD PLOTTING DATAFRAMES
+# ============================================================
+
+to_plot_df <- function(obj) {
+
+  embeddings <- Embeddings(
+    obj[["umap"]]
+  )[
+    ,
+    1:2,
+    drop = FALSE
+  ]
+
+  meta <- obj[[]]
+
+  cells <- rownames(embeddings)
+
+  out <- data.frame(
+
+    Cell = cells,
+
+    UMAP1 = embeddings[, 1],
+
+    UMAP2 = embeddings[, 2],
+
+    Cluster = as.character(
+      meta[cells, "seurat_clusters"]
+    ),
+
+    Tissue = as.character(
+      meta[cells, "tissue"]
+    ),
+
+    Annotation = as.character(
+      meta[cells, "Poster_Annotation"]
+    ),
+
+    Score = as.numeric(
+      meta[cells, "TFH3_Score"]
+    ),
+
+    ScoreZ = as.numeric(
+      meta[cells, "TFH3_MeanZ"]
+    ),
+
+    ScoreLog = as.numeric(
+      meta[cells, "TFH3_MeanLogNorm"]
+    ),
+
+    TripleDetected = as.logical(
+      meta[cells, "TFH3_TripleDetected"]
+    ),
+
+    row.names = NULL
+  )
+
+  out$Annotation <- factor(
+    out$Annotation,
+    levels = unname(
+      annotation_map[keep]
+    )
+  )
+
+  out$Tissue <- factor(
+    out$Tissue,
+    levels = tissues
+  )
+
+  return(out)
+}
+
+Dall <- to_plot_df(O)
+
+D <- to_plot_df(P)
+
+D$IsTfh <- D$Cluster == opt$tfh
+
+
+# ============================================================
+# 13. CENTERED UMAP ZOOM
+#
+# Changes plotting limits only.
+# Does not remove cells from the analysis.
+# ============================================================
+
+zoom <- NULL
+
+if (!opt$no_zoom) {
+
+  x_quartiles <- quantile(
+    D$UMAP1,
+    c(0.25, 0.75),
+    na.rm = TRUE
+  )
+
+  x_iqr <- diff(
+    x_quartiles
+  )
+
+  if (
+    is.finite(x_iqr) &&
+    x_iqr > 0
+  ) {
+
+    inlier <- (
+      D$UMAP1 >= (
+        x_quartiles[1] -
+          opt$zoom_iqr * x_iqr
+      ) &
+      D$UMAP1 <= (
+        x_quartiles[2] +
+          opt$zoom_iqr * x_iqr
+      )
+    )
+
+    if (
+      sum(inlier) >=
+        0.75 * nrow(D)
+    ) {
+
+      range_x <- range(
+        D$UMAP1[inlier]
+      )
+
+      range_y <- range(
+        D$UMAP2[inlier]
+      )
+
+      add_padding <- function(r) {
+
+        delta <- diff(r)
+
+        if (delta == 0) {
+          delta <- 1
+        }
+
+        r + c(
+          -0.07,
+          0.07
+        ) * delta
+      }
+
+      zoom <- list(
+        x = add_padding(range_x),
+        y = add_padding(range_y)
+      )
+    }
+  }
+}
+
+within_view <- function(x) {
+
+  if (is.null(zoom)) {
+
+    return(
+      rep(TRUE, nrow(x))
+    )
+  }
+
+  (
+    x$UMAP1 >= zoom$x[1] &
+    x$UMAP1 <= zoom$x[2] &
+    x$UMAP2 >= zoom$y[1] &
+    x$UMAP2 <= zoom$y[2]
+  )
+}
+
+D$InView <- within_view(D)
+
+zoom_summary <- do.call(
+  rbind,
+  lapply(tissues, function(tis) {
+
+    x <- D[
+      D$Tissue == tis,
+      ,
+      drop = FALSE
+    ]
+
+    data.frame(
+      Tissue = tis,
+      Visible = sum(x$InView),
+      OutsideView = sum(!x$InView)
+    )
+  })
+)
+
+save_csv(
+  zoom_summary,
+  "Zoom_Visibility_Report.csv"
+)
+
+cat(
+  "Cells outside centered view:",
+  sum(!D$InView),
+  "\n"
+)
+
+coord_selection <- function() {
+
+  if (is.null(zoom)) {
+
+    coord_fixed()
+
+  } else {
+
+    coord_fixed(
+      xlim = zoom$x,
+      ylim = zoom$y,
+      expand = TRUE
+    )
+  }
+}
+
+
+# ============================================================
+# 14. TISSUE LABELS
+# ============================================================
+
+label_tissue <- function(x) {
+
+  counts <- table(
+    factor(
+      x$Tissue,
+      levels = tissues
+    )
+  )
+
+  labels <- setNames(
+    sprintf(
+      "%s BM | n = %d",
+      tissues,
+      as.integer(counts)
+    ),
+    tissues
+  )
+
+  x$Panel <- factor(
+    unname(
+      labels[as.character(x$Tissue)]
+    ),
+    levels = unname(
+      labels[tissues]
+    )
+  )
+
+  return(x)
+}
+
+D <- label_tissue(D)
+
+Dall <- label_tissue(Dall)
+
+
+# ============================================================
+# 15. ANNOTATION LABEL CENTERS
+# ============================================================
+
+label_centers <- do.call(
+  rbind,
+  lapply(
+    levels(D$Annotation),
+    function(nm) {
+
+      x <- D[
+        D$Annotation == nm &
+        D$InView,
+        ,
+        drop = FALSE
+      ]
+
+      if (nrow(x) == 0) {
+        return(NULL)
+      }
+
+      data.frame(
+        Annotation = nm,
+        UMAP1 = median(x$UMAP1),
+        UMAP2 = median(x$UMAP2)
+      )
+    }
+  )
+)
+
+
+# ============================================================
+# 16. FIGURE 1 - ANNOTATED JOINT UMAP
+#
+# UPDATED:
+# Points enlarged by 20%.
+# ============================================================
+
+cat("\nGenerating annotated UMAP...\n")
+
+p_annot <- ggplot(
+  D,
+  aes(
+    x = UMAP1,
+    y = UMAP2,
+    color = Annotation
+  )
+) +
+
+  geom_point(
+    size = annotated_point_size,
+    alpha = 0.94
+  ) +
+
+  scale_color_manual(
+    values = annotation_colors,
+    drop = FALSE
+  ) +
+
+  ggrepel::geom_label_repel(
+    data = label_centers,
+
+    aes(
+      x = UMAP1,
+      y = UMAP2,
+      label = Annotation
+    ),
+
+    inherit.aes = FALSE,
+
+    size = 3.8,
+
+    fontface = "bold",
+
+    color = ink,
+
+    fill = "white",
+
+    seed = 42,
+
+    max.overlaps = Inf,
+
+    box.padding = 0.35,
+
+    show.legend = FALSE
+  ) +
+
+  coord_selection() +
+
+  labs(
+    title = "Annotated joint UMAP",
+    subtitle = "Skull and Sternum Bone Marrow",
+    x = "UMAP 1",
+    y = "UMAP 2",
+    color = "Cell population"
+  ) +
+
+  poster_theme(17)
+
+save_fig(
+  p_annot,
+  "Fig01_Annotated_Joint_UMAP_Centered",
+  16,
+  10
+)
+
+
+# ============================================================
+# 17. FIGURE 2 - ANNOTATED SPLIT UMAP
+#
+# UPDATED:
+# Slightly larger points.
+# ============================================================
+
+p_split <- ggplot(
+  D,
+  aes(
+    x = UMAP1,
+    y = UMAP2,
+    color = Annotation
+  )
+) +
+
+  geom_point(
+    size = split_point_size,
+    alpha = 0.94
+  ) +
+
+  facet_wrap(
+    ~Panel,
+    nrow = 1,
+    scales = "fixed"
+  ) +
+
+  scale_color_manual(
+    values = annotation_colors,
+    drop = FALSE
+  ) +
+
+  coord_selection() +
+
+  labs(
+    title = "Cell populations by tissue",
+    subtitle = "Shared selected-cell UMAP coordinates",
+    x = "UMAP 1",
+    y = "UMAP 2",
+    color = "Cell population"
+  ) +
+
+  poster_theme(16)
+
+save_fig(
+  p_split,
+  "Fig02_Annotated_Skull_Sternum_Split",
+  21,
+  9
+)
+
+
+# ============================================================
+# 18. CONTINUOUS SCORE COLOR SCALE
+# ============================================================
+
+if (opt$score_method == "zmean") {
+
+  score_cap <- as.numeric(
+    quantile(
+      abs(Dall$Score),
+      0.99,
+      na.rm = TRUE
+    )
+  )
+
+  if (
+    !is.finite(score_cap) ||
+    score_cap <= 0
+  ) {
+    score_cap <- 1
+  }
+
+  score_scale <- function() {
+
+    scale_color_gradient2(
+      low = "#9AABBF",
+      mid = "#E6EAF0",
+      high = "#B71942",
+      midpoint = 0,
+      limits = c(
+        -score_cap,
+        score_cap
+      ),
+      oob = scales::squish,
+      name = "Average gene\nz-score"
+    )
+  }
+
+  score_subtitle <- paste(
+    "Mean z-scored log-normalized expression:",
+    "Pdcd1, Tox, Icos"
+  )
+
+} else {
+
+  score_cap <- as.numeric(
+    quantile(
+      Dall$Score,
+      0.99,
+      na.rm = TRUE
+    )
+  )
+
+  if (
+    !is.finite(score_cap) ||
+    score_cap <= 0
+  ) {
+    score_cap <- 1
+  }
+
+  score_scale <- function() {
+
+    scale_color_gradientn(
+      colours = c(
+        "#E7EBF0",
+        "#F2ADB7",
+        "#DB5975",
+        "#951B40"
+      ),
+      limits = c(
+        0,
+        score_cap
+      ),
+      oob = scales::squish,
+      name = "Mean log-normalized\nexpression"
+    )
+  }
+
+  score_subtitle <- paste(
+    "Mean log-normalized expression:",
+    "Pdcd1, Tox, Icos"
+  )
+}
+
+
+# ============================================================
+# 19. CONTINUOUS TFH SCORE PLOT FUNCTION
+# ============================================================
+
+make_score_plot <- function(
+  data,
+  split = FALSE,
+  selected = TRUE,
+  title = "Tfh signature"
+) {
+
+  data <- data[
+    order(data$Score),
+    ,
+    drop = FALSE
+  ]
+
+  p <- ggplot(
+    data,
+    aes(
+      x = UMAP1,
+      y = UMAP2,
+      color = Score
+    )
+  ) +
+
+    geom_point(
+      size = score_point_size,
+      alpha = 0.97
+    ) +
+
+    score_scale() +
+
+    labs(
+      title = title,
+      subtitle = score_subtitle,
+      x = "UMAP 1",
+      y = "UMAP 2"
+    ) +
+
+    poster_theme(17) +
+
+    theme(
+      legend.position = "right"
+    )
+
+  if (split) {
+
+    p <- p +
+
+      facet_wrap(
+        ~Panel,
+        nrow = 1,
+        scales = "fixed"
+      )
+  }
+
+  if (selected) {
+
+    p <- p + coord_selection()
+
+  } else {
+
+    p <- p + coord_fixed()
+  }
+
+  return(p)
+}
+
+
+# ============================================================
+# 20. CONTINUOUS SIGNATURE FIGURES
+#
+# UPDATED:
+# Removed "| All cells" from the second image title.
+# ============================================================
+
+cat("\nGenerating continuous score UMAPs...\n")
+
+# All original cells - TITLE FIXED
+
+p_score_all <- make_score_plot(
+  Dall,
+  split = FALSE,
+  selected = FALSE,
+  title = "Tfh signature"
+)
+
+# All cells, tissue split
+
+p_score_full_split <- make_score_plot(
+  Dall,
+  split = TRUE,
+  selected = FALSE,
+  title = "Tfh signature by tissue"
+)
+
+# Selected clusters, centered
+
+p_score_joint <- make_score_plot(
+  D,
+  split = FALSE,
+  selected = TRUE,
+  title = "Tfh signature"
+)
+
+# Selected clusters, split by tissue
+
+p_score_split <- make_score_plot(
+  D,
+  split = TRUE,
+  selected = TRUE,
+  title = "Tfh signature by tissue"
+)
+
+save_fig(
+  p_score_all,
+  "Fig04_Tfh_Score_AllCells_UMAP",
+  16,
+  10
+)
+
+save_fig(
+  p_score_full_split,
+  "Fig05_Tfh_Score_AllCells_Split",
+  21,
+  9
+)
+
+save_fig(
+  p_score_joint,
+  "Fig06_Tfh_Score_Selected_Centered",
+  16,
+  10
+)
+
+save_fig(
+  p_score_split,
+  "Fig07_Tfh_Score_Selected_Split_Centered",
+  21,
+  9
+)
+
+
+# ============================================================
+# 21. TFH CLUSTER HIGHLIGHT
+# ============================================================
+
+tfh_df <- D[
+  D$IsTfh,
+  ,
+  drop = FALSE
+]
+
+p_highlight <- ggplot(
+  D,
+  aes(
+    x = UMAP1,
+    y = UMAP2
+  )
+) +
+
+  geom_point(
+    color = "#DCE3EB",
+    size = opt$point_size * 0.9,
+    alpha = 0.8
+  ) +
+
+  geom_point(
+    data = tfh_df,
+    color = crimson,
+    size = opt$point_size * 1.38,
+    alpha = 0.97
+  ) +
+
+  facet_wrap(
+    ~Panel,
+    nrow = 1,
+    scales = "fixed"
+  ) +
+
+  coord_selection() +
+
+  labs(
+    title = "Tfh cluster distribution",
+    subtitle = paste(
+      "Original cluster",
+      opt$tfh,
+      "highlighted"
+    ),
+    x = "UMAP 1",
+    y = "UMAP 2"
+  ) +
+
+  poster_theme(16)
+
+save_fig(
+  p_highlight,
+  "Fig08_Tfh_Cluster_Highlight",
+  21,
+  9
+)
+
+
+# ============================================================
+# 22. TFH CLUSTER FREQUENCY
+# ============================================================
+
+cluster_frequency <- do.call(
+  rbind,
+  lapply(
+    tissues,
+    function(tis) {
+
+      sub <- D[
+        D$Tissue == tis,
+        ,
+        drop = FALSE
+      ]
+
+      total <- nrow(sub)
+
+      tfh_count <- sum(sub$IsTfh)
+
+      data.frame(
+        Tissue = tis,
+        Total = total,
+        TfhCluster = tfh_count,
+        Percent = 100 * tfh_count / total
+      )
+    }
+  )
+)
+
+cluster_frequency$Tissue <- factor(
+  cluster_frequency$Tissue,
+  levels = tissues
+)
+
+cluster_frequency$Label <- sprintf(
+  "%.1f%%\n%d / %d cells",
+  cluster_frequency$Percent,
+  cluster_frequency$TfhCluster,
+  cluster_frequency$Total
+)
+
+save_csv(
+  cluster_frequency,
+  "Tfh_Cluster_Frequency_SelectedCells.csv"
+)
+
+p_freq <- ggplot(
+  cluster_frequency,
+  aes(
+    x = Tissue,
+    y = Percent
+  )
+) +
+
+  geom_col(
+    width = 0.56,
+    fill = crimson
+  ) +
+
+  geom_text(
+    aes(label = Label),
+    vjust = -0.3,
+    size = 4.5,
+    fontface = "bold",
+    color = ink
+  ) +
+
+  coord_cartesian(
+    ylim = c(
+      0,
+      max(
+        5,
+        max(cluster_frequency$Percent) * 1.5
+      )
+    )
+  ) +
+
+  labs(
+    title = "Tfh cluster frequency",
+    subtitle = "Among retained clusters per tissue",
+    x = NULL,
+    y = "Cluster frequency (%)",
+    caption = "Descriptive cell proportions."
+  ) +
+
+  poster_theme(16)
+
+save_fig(
+  p_freq,
+  "Fig09_Tfh_Cluster_Frequency",
+  9,
+  7
+)
+
+
+# ============================================================
+# 23. CONTINUOUS SCORE STATISTICS
+# ============================================================
+
+score_statistics <- do.call(
+  rbind,
+  lapply(
+    c("All", "Selected"),
+    function(scope) {
+
+      x <- if (scope == "All") {
+        Dall
+      } else {
+        D
+      }
+
+      do.call(
+        rbind,
+        lapply(
+          tissues,
+          function(tis) {
+
+            scores <- x[
+              x$Tissue == tis,
+              "Score"
+            ]
+
+            data.frame(
+              Scope = scope,
+              Tissue = tis,
+              N = length(scores),
+              MeanScore = mean(scores),
+              MedianScore = median(scores),
+              SDScore = sd(scores)
+            )
+          }
+        )
+      )
+    }
+  )
+)
+
+save_csv(
+  score_statistics,
+  "Tfh3_Score_ByTissue.csv"
+)
+
+cat("\nTfh score statistics:\n")
+print(score_statistics)
+
+
+# ============================================================
+# 24. SIGNATURE SCORE VIOLIN PLOT
+# ============================================================
+
+p_distribution <- ggplot(
+  D,
+  aes(
+    x = Tissue,
+    y = Score,
+    fill = Tissue
+  )
+) +
+
+  geom_violin(
+    trim = FALSE,
+    alpha = 0.6,
+    color = "#5B6878",
+    linewidth = 0.3
+  ) +
+
+  geom_boxplot(
+    width = 0.22,
+    outlier.shape = NA,
+    alpha = 0.95
+  ) +
+
+  scale_fill_manual(
+    values = c(
+      Skull = "#4792A4",
+      Sternum = "#B87999"
+    )
+  ) +
+
+  labs(
+    title = "Continuous Tfh signature distribution",
+    subtitle = "Descriptive cell-level distribution",
+    x = NULL,
+
+    y = if (
+      opt$score_method == "zmean"
+    ) {
+      "Average gene z-score"
+    } else {
+      "Mean log-normalized expression"
+    }
+  ) +
+
+  poster_theme(15) +
+
+  theme(
+    legend.position = "none"
+  )
+
+save_fig(
+  p_distribution,
+  "Fig10_Tfh_Score_Distribution_ByTissue",
+  10,
+  7
+)
+
+
+# ============================================================
+# 25. SEVEN TFH MARKER FEATUREPLOTS
+# ============================================================
+
+cat("\nGenerating Tfh marker FeaturePlots...\n")
+
+available_features <- intersect(
+  feature_genes,
+  rownames(P[["RNA"]])
+)
+
+feature_matrix <- LayerData(
+  P,
+  assay = "RNA",
+  layer = "data"
+)
+
+feature_matrix <- as.matrix(
+  feature_matrix[
+    available_features,
+    D$Cell,
+    drop = FALSE
+  ]
+)
+
+feature_plots <- list()
+
+for (gene in available_features) {
+
+  cat("--> Marker:", gene, "\n")
+
+  dd <- D
+
+  dd$Expression <- as.numeric(
+    feature_matrix[
+      gene,
+      dd$Cell
+    ]
+  )
+
+  dd <- dd[
+    order(dd$Expression),
+    ,
+    drop = FALSE
+  ]
+
+  upper <- as.numeric(
+    quantile(
+      dd$Expression,
+      0.99,
+      na.rm = TRUE
+    )
+  )
+
+  if (
+    !is.finite(upper) ||
+    upper <= 0
+  ) {
+    upper <- 1
+  }
+
+  p_gene <- ggplot(
+    dd,
+    aes(
+      x = UMAP1,
+      y = UMAP2,
+      color = Expression
+    )
+  ) +
+
+    geom_point(
+      size = feature_point_size,
+      alpha = 0.95
+    ) +
+
+    facet_wrap(
+      ~Panel,
+      nrow = 1,
+      scales = "fixed"
+    ) +
+
+    scale_color_gradientn(
+      colours = c(
+        "#E8ECF2",
+        "#F1B4BF",
+        "#CE5876",
+        "#781C3B"
+      ),
+      limits = c(
+        0,
+        upper
+      ),
+      oob = scales::squish,
+      name = "Log-normalized\nexpression"
+    ) +
+
+    coord_selection() +
+
+    labs(
+      title = gene,
+      x = "UMAP 1",
+      y = "UMAP 2"
+    ) +
+
+    poster_theme(14)
+
+  feature_plots[[gene]] <- p_gene
+
+  save_fig(
+    p_gene,
+    paste0(
+      "Marker_",
+      gene,
+      "_Skull_vs_Sternum"
+    ),
+    18,
+    7
+  )
+}
+
+
+# ============================================================
+# 26. FEATUREPLOT ATLASES
+# ============================================================
+
+p_feature_atlas <- wrap_plots(
+  feature_plots,
+  ncol = 2
+) +
+
+  plot_annotation(
+    title = "Tfh-associated marker expression | Skull vs Sternum",
+    subtitle = "Gene-specific expression scales shared between tissues"
+  )
+
+save_fig(
+  p_feature_atlas,
+  "Fig11_SevenMarker_FeatureAtlas",
+  26,
+  20
+)
+
+three_atlas <- wrap_plots(
+  feature_plots[signature_genes],
+  ncol = 1
+) +
+
+  plot_annotation(
+    title = "Pdcd1 / Tox / Icos | Individual gene expression"
+  )
+
+save_fig(
+  three_atlas,
+  "Fig12_ThreeGene_FeatureAtlas",
+  20,
+  23
+)
+
+
+# ============================================================
+# 27. CELL-LEVEL EXPRESSION TABLE
+# ============================================================
+
+cell_table <- data.frame(
+
+  Cell = colnames(O),
+
+  Tissue = as.character(O$tissue),
+
+  Cluster = as.character(O$seurat_clusters),
+
+  Annotation = as.character(O$Poster_Annotation),
+
+  Pdcd1_LogNorm = expr3[
+    colnames(O),
+    "Pdcd1"
+  ],
+
+  Tox_LogNorm = expr3[
+    colnames(O),
+    "Tox"
+  ],
+
+  Icos_LogNorm = expr3[
+    colnames(O),
+    "Icos"
+  ],
+
+  Tfh3_MeanZ = O$TFH3_MeanZ,
+
+  Tfh3_MeanLogNorm = O$TFH3_MeanLogNorm,
+
+  Tfh3_TripleDetected = O$TFH3_TripleDetected,
+
+  IncludedInSelectedUMAP = (
+    as.character(O$seurat_clusters) %in% keep
+  )
+)
+
+save_csv(
+  cell_table,
+  "Tfh3_CellLevel_Expression_Scores.csv"
+)
+
+
+# ============================================================
+# 28. SAVE ANNOTATED OBJECTS
+# ============================================================
+
+if (opt$save_rds) {
+
+  cat("\nSaving annotated Seurat objects...\n")
+
+  saveRDS(
+    O,
+    file.path(
+      opt$outdir,
+      "Joint_AllCells_With_Tfh3_Scores.rds"
+    )
+  )
+
+  saveRDS(
+    P,
+    file.path(
+      opt$outdir,
+      "Joint_SelectedCells_With_Tfh3_Scores.rds"
+    )
+  )
+}
+
+
+# ============================================================
+# 29. FINAL COMPOSITE
+# ============================================================
+
+cat("\nAssembling final poster...\n")
+
+row_top <- (
+  (
+    p_annot +
+      theme(legend.position = "none")
+  ) |
+  p_split
+)
+
+row_score <- (
+  p_score_joint |
+  p_score_split
+)
+
+row_bottom <- (
+  p_highlight |
+  (
+    p_freq +
+      theme(
+        plot.caption = element_blank()
+      )
+  )
+)
+
+final <- (
+
+  row_top /
+
+  p_dot /
+
+  row_score /
+
+  row_bottom
+
+) +
+
+  plot_layout(
+    heights = c(
+      7,
+      dot_height,
+      7,
+      6
+    )
+  ) +
+
+  plot_annotation(
+
+    title = paste(
+      "Tfh populations and continuous signature",
+      "| Skull vs Sternum BM"
+    ),
+
+    subtitle = paste(
+      "Joint analysis: marker-guided annotations",
+      "and mean scaled Pdcd1 / Tox / Icos expression"
+    ),
+
+    caption = paste0(
+      "Selected UMAPs exclude clusters ",
+      paste(exclude, collapse = ", "),
+      "; DotPlot retains all original clusters. ",
+      "Centered selected views have ",
+      sum(!D$InView),
+      " cells outside the displayed area. ",
+      "Scores and counts include those cells. ",
+      "Tfh annotation remains provisional. ",
+      "Cluster frequencies are descriptive."
+    ),
+
+    tag_levels = "A",
+
+    theme = theme(
+
+      plot.title = element_text(
+        face = "bold",
+        size = 30,
+        color = ink
+      ),
+
+      plot.subtitle = element_text(
+        size = 17,
+        color = muted
+      ),
+
+      plot.caption = element_text(
+        size = 10,
+        color = muted
+      ),
+
+      plot.tag = element_text(
+        face = "bold",
+        size = 22,
+        color = ink
+      )
+    )
+  )
+
+final_height <- (
+  7 +
+  dot_height +
+  7 +
+  6 +
+  2
+)
+
+save_fig(
+  final,
+  "FINAL_POSTER_COMPOSITE",
+  26,
+  final_height
+)
+
+
+# ============================================================
+# 30. README
+# ============================================================
+
+readme <- c(
+
+  "FINAL INTEGRATED TFH POSTER",
+
+  "",
+
+  paste("Input:", opt$input),
+
+  paste("Original cells:", ncol(O)),
+
+  paste("Selected cells:", ncol(P)),
+
+  paste(
+    "Selected clusters:",
+    paste(keep, collapse = ", ")
+  ),
+
+  paste(
+    "Excluded clusters:",
+    paste(exclude, collapse = ", ")
+  ),
+
+  paste("Tfh cluster:", opt$tfh),
+
+  paste(
+    "Score method:",
+    opt$score_method
+  ),
+
+  "",
+
+  "VISUAL UPDATES:",
+
+  "Annotated UMAP point size increased by 20%.",
+
+  "Split annotation point size increased slightly.",
+
+  "Continuous score figure title: Tfh signature.",
+
+  "",
+
+  "SCORE DEFINITION:",
+
+  "zmean: mean gene-wise z-score of log-normalized",
+  "Pdcd1, Tox, Icos expression across all joint cells.",
+
+  "meanlog: mean log-normalized expression.",
+
+  "",
+
+  "Z-score reference is the full joint object.",
+
+  "UMAP coordinates are preserved unless --reumap is used.",
+
+  "The selected zoom changes display limits only.",
+
+  "The full DotPlot contains all original clusters.",
+
+  "Tfh cluster frequency uses retained cells.",
+
+  "",
+
+  "SCIENTIFIC NOTES:",
+
+  "Marker-guided cell-type labels are provisional.",
+
+  "Three-gene expression is not definitive Tfh identity.",
+
+  "Cell-level distributions are descriptive.",
+
+  "No donor-level significance is claimed.",
+
+  "",
+
+  "Output formats: PNG, PDF, CSV and optional RDS."
+)
+
+writeLines(
+  readme,
+  file.path(
+    opt$outdir,
+    "README_Methods_And_Figures.txt"
+  )
+)
+
+
+# ============================================================
+# 31. COMPLETION
+# ============================================================
+
+cat("\n========================================\n")
+cat("FINAL POSTER VISUALIZATION COMPLETED\n")
+cat("========================================\n")
+
+cat(
+  "Output:",
+  opt$outdir,
+  "\n"
+)
+
+cat(
+  "Total cells:",
+  ncol(O),
+  "\n"
+)
+
+cat(
+  "Selected cells:",
+  ncol(P),
+  "\n"
+)
+
+cat(
+  "Annotated point size:",
+  annotated_point_size,
+  "\n"
+)
+
+cat(
+  "Score figure title: Tfh signature\n"
+)
+
+cat("\nCluster frequencies:\n")
+print(cluster_frequency)
+
+cat("\nZoom report:\n")
+print(zoom_summary)
+
+cat("\nAll figures saved as PNG and PDF.\n")
+cat("========================================\n")
